@@ -46,6 +46,33 @@ maturin_build() {  # исходники → колесо через maturin (Rus
   local T; T="$(echo "$HOST_TRIPLE" | tr 'a-z-' 'A-Z_')"
   export "CARGO_TARGET_${T}_LINKER=$CC_WHEEL" "CC_${HOST_TRIPLE//-/_}=$CC_WHEEL" "CXX_${HOST_TRIPLE//-/_}=$CXX_WHEEL" \
          "AR_${HOST_TRIPLE//-/_}=$AR"
+  # Termux поставляет libpython3.X.so, но не ABI3-стаб libpython3.so.
+  # maturin/PyO3 могут передать -lpython3 независимо от нашего RUSTFLAGS.
+  # Для Shazam перенаправляем именно этот аргумент при линковке, до создания ELF.
+  if [[ "$PKG" == shazamio-core ]]; then
+    local linker="$OUT/shazam-python-linker.sh"
+    cat > "$linker" <<'LINKER'
+#!/usr/bin/env bash
+set -euo pipefail
+args=()
+while (($#)); do
+  case "$1" in
+    -lpython3|-l:libpython3.so) args+=("-lpython$PY_MM") ;;
+    -l)
+      if [[ "${2:-}" == python3 || "${2:-}" == :libpython3.so ]]; then
+        args+=("-lpython$PY_MM"); shift
+      else
+        args+=("$1")
+      fi ;;
+    *) args+=("$1") ;;
+  esac
+  shift
+done
+exec "$CC_WHEEL" "${args[@]}"
+LINKER
+    chmod +x "$linker"
+    export "CARGO_TARGET_${T}_LINKER=$linker"
+  fi
   export PYO3_CROSS_LIB_DIR="$PREFIX/lib" PYO3_CROSS_PYTHON_VERSION="$PY_MM" ANDROID_API_LEVEL="$WHEEL_API_LEVEL"
   export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME" ANDROID_NDK="$ANDROID_NDK_HOME"
   # крейты с cmake внутри (BoringSSL и т.п.) — тулчейн NDK
@@ -141,7 +168,28 @@ EOF
            | python3 -c "import json,sys,re; r=json.load(sys.stdin)['install'][0]['metadata']['requires_dist']; print(next(re.search(r'==\s*([\w.]+)', x).group(1) for x in r if x.lower().replace('_','-').startswith('shazamio-core')))")"
     d="$(unpack)"
     maturin_build "$d"
-    for w in "$EXTRA"/shazamio_core-"$VER"-*.whl; do python3 "$ROOT/build/retag_wheel.py" "$w" "$PIN+frx.$VER"; done ;;
+    for w in "$EXTRA"/shazamio_core-"$VER"-*.whl; do python3 "$ROOT/build/retag_wheel.py" "$w" "$PIN+frx.$VER"; done
+    # Не пропускаем несовместимое колесо дальше в публикацию.
+    python3 - "$TOOLCHAIN/bin/llvm-readelf" "$PY_MM" "$EXTRA"/shazamio_core-*.whl <<'PY'
+import pathlib, re, subprocess, sys, tempfile, zipfile
+
+readelf, py_mm, *wheels = sys.argv[1:]
+expected = f"libpython{py_mm}.so"
+for wheel in wheels:
+    with zipfile.ZipFile(wheel) as archive, tempfile.TemporaryDirectory() as tmp:
+        modules = [name for name in archive.namelist() if name.endswith(".so")]
+        if not modules:
+            raise SystemExit(f"{wheel}: native module not found")
+        for name in modules:
+            path = pathlib.Path(tmp) / pathlib.Path(name).name
+            path.write_bytes(archive.read(name))
+            output = subprocess.check_output([readelf, "-d", str(path)], text=True)
+            needed = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", output)
+            print(f"{name}: DT_NEEDED = {needed}")
+            if "libpython3.so" in needed or expected not in needed:
+                raise SystemExit(f"{wheel}: expected only version-specific Python linkage ({expected})")
+PY
+    ;;
   *)
     # обычный пакет без особых рецептов: Rust (есть Cargo.toml) — maturin, иначе C/C++ — cibuildwheel.
     # Так собирается большинство пакетов; если не вышло — нужен свой рецепт выше.
