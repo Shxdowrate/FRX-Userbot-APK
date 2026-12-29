@@ -1,0 +1,71 @@
+name: Shazam Android linkage test
+
+# Тестовые сборки не попадают в общий релиз wheels.
+on:
+  push:
+    branches: ['fix/shazam-termux-link']
+    paths: ['build/build_extra.sh', '.github/workflows/shazam-link-test.yml']
+  pull_request:
+    paths: ['build/build_extra.sh', '.github/workflows/shazam-link-test.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, x86_64]
+    env:
+      ABI: ${{ matrix.abi }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Python для Android
+        run: build/step.sh python build/fetch_python.sh
+      - name: Сборка Shazam и проверка ELF
+        run: build/step.sh shazamio-core build/build_extra.sh shazamio-core
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shazam-link-test-${{ matrix.abi }}
+          path: out/${{ matrix.abi }}/extra/shazamio_core-*.whl
+          if-no-files-found: error
+
+  termux:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: shazam-link-test-x86_64
+          path: candidate
+      - name: Импорт кандидата в чистом Termux
+        run: |
+          chmod -R a+rX candidate
+          docker run --rm --privileged -v "$PWD/candidate:/candidate:ro" termux/termux-docker:x86_64 bash -euc '
+            echo "deb https://packages-cf.termux.dev/apt/termux-main stable main" > "$PREFIX/etc/apt/sources.list"
+            apt-get update -q
+            apt-get install -y -q python python-numpy python-cryptography ffmpeg
+            python -m venv --system-site-packages "$HOME/frx-test"
+            . "$HOME/frx-test/bin/activate"
+            python -V
+            python -m pip install -q --upgrade pip
+            export ANDROID_API_LEVEL=24
+            export PIP_FIND_LINKS="https://github.com/Shxdowrate/FRX-Userbot-APK/releases/expanded_assets/wheels"
+            export PIP_PREFER_BINARY=1
+            python -m pip install --no-deps /candidate/*.whl
+            python -m pip install shazamio audioop-lts
+            python -c "import shazamio_core, shazamio; print(shazamio_core.__file__); print(shazamio.__file__)"
+            python -c "import glob, zipfile, hashlib, importlib.metadata as m; d=m.distribution(\"shazamio-core\"); z=zipfile.ZipFile(glob.glob(\"/candidate/*.whl\")[0]); n=next(n for n in z.namelist() if n.endswith(\"shazamio_core.abi3.so\")); assert hashlib.sha256(d.locate_file(n).read_bytes()).digest()==hashlib.sha256(z.read(n)).digest(), \"Installed wheel differs from tested artifact\"; print(\"SHAZAM CANDIDATE OK\")"
+          '
